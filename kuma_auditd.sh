@@ -1,12 +1,340 @@
 #!/bin/bash
-#Version 3 (03.11.2026)
+#Version 4 (17.12.2026)
+
+# Set standard system PATH
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# Check root privileges before initializing logging
+if [[ "$EUID" -ne 0 ]]; then
+    echo "Error: This script must be run as root or with sudo" >&2
+    exit 1
+fi
+
+# ==========================================================
+# KUMA Auditd Installation Logging
+# TCP / UDP / TLS support
+# ==========================================================
+
+KUMA_INSTALL_LOG="/var/log/kuma_auditd_install.log"
+KUMA_INSTALL_HOST=""
+KUMA_INSTALL_PORT=""
+KUMA_INSTALL_PROTOCOL=""
+KUMA_INSTALL_TLS=0
+KUMA_INSTALL_TLS_CA=""
+KUMA_INSTALL_TLS_PEER=""
+KUMA_INSTALL_ID="$(hostname -s)_$(date +%s)_$$"
+
+# Read connection parameters without changing original arguments
+KUMA_INSTALL_ARGS=("$@")
+
+for ((i=0; i<${#KUMA_INSTALL_ARGS[@]}; i++)); do
+    case "${KUMA_INSTALL_ARGS[i]}" in
+        -kuma_host|-kuma_ip)
+            KUMA_INSTALL_HOST="${KUMA_INSTALL_ARGS[i+1]:-}"
+            ;;
+        -port)
+            KUMA_INSTALL_PORT="${KUMA_INSTALL_ARGS[i+1]:-}"
+            ;;
+        -tcp)
+            KUMA_INSTALL_PROTOCOL="--tcp"
+            ;;
+        -udp)
+            KUMA_INSTALL_PROTOCOL="--udp"
+            ;;
+        -tls)
+            KUMA_INSTALL_TLS=1
+            ;;
+        -tls_ca)
+            KUMA_INSTALL_TLS_CA="${KUMA_INSTALL_ARGS[i+1]:-}"
+            ;;
+        -tls_peer)
+            KUMA_INSTALL_TLS_PEER="${KUMA_INSTALL_ARGS[i+1]:-}"
+            ;;
+    esac
+done
+
+# Resolve CA certificate path before installation
+if [ -n "$KUMA_INSTALL_TLS_CA" ]; then
+    KUMA_INSTALL_TLS_CA=$(realpath -m "$KUMA_INSTALL_TLS_CA")
+fi
+
+# Create temporary log for current installation
+KUMA_INSTALL_TMP=$(mktemp) || exit 1
+
+# Preserve original output streams
+exec 3>&1 4>&2
+
+# Write output to terminal and log files
+exec > >(tee -a "$KUMA_INSTALL_LOG" "$KUMA_INSTALL_TMP") 2>&1
+KUMA_INSTALL_TEE_PID=$!
+
+# Send installation log using TCP or UDP
+kuma_install_send_plain() {
+
+    local message="$1"
+
+    timeout 15 logger \
+        --server "$KUMA_INSTALL_HOST" \
+        --port "$KUMA_INSTALL_PORT" \
+        "$KUMA_INSTALL_PROTOCOL" \
+        --rfc3164 \
+        --tag kuma_auditd_install \
+        --priority local6.info \
+        --size 8192 \
+        -- "$message"
+}
+
+# Send installation log using TLS
+kuma_install_send_tls() {
+
+    local message="$1"
+    local syslog_message
+    local peer
+
+    local -a openssl_args=(
+        -connect "${KUMA_INSTALL_HOST}:${KUMA_INSTALL_PORT}"
+        -quiet
+        -no_ign_eof
+    )
+
+    # TLS is supported only over TCP
+    if [ "$KUMA_INSTALL_PROTOCOL" != "--tcp" ]; then
+        echo "Error: TLS logging requires TCP"
+        return 1
+    fi
+
+    # Configure certificate verification
+    if [ -n "$KUMA_INSTALL_TLS_CA" ]; then
+
+        if [ ! -r "$KUMA_INSTALL_TLS_CA" ]; then
+            echo "Error: TLS CA certificate is not readable"
+            return 1
+        fi
+
+        openssl_args+=(
+            -CAfile "$KUMA_INSTALL_TLS_CA"
+            -verify_return_error
+        )
+
+        peer="${KUMA_INSTALL_TLS_PEER:-$KUMA_INSTALL_HOST}"
+
+        # Verify IP address or DNS hostname
+        if [[ "$peer" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            openssl_args+=(
+                -verify_ip "$peer"
+            )
+        else
+            openssl_args+=(
+                -servername "$peer"
+                -verify_hostname "$peer"
+            )
+        fi
+
+    else
+
+        # TLS without mandatory certificate verification
+        if [ -n "$KUMA_INSTALL_TLS_PEER" ]; then
+            openssl_args+=(
+                -servername "$KUMA_INSTALL_TLS_PEER"
+            )
+        elif [[ ! "$KUMA_INSTALL_HOST" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            openssl_args+=(
+                -servername "$KUMA_INSTALL_HOST"
+            )
+        fi
+
+    fi
+
+    # Build RFC3164 Syslog message
+    syslog_message="<182>$(LC_ALL=C date '+%b %e %T') $(hostname -s) kuma_auditd_install: $message"
+
+    # Send message using newline framing
+    printf '%s\n' "$syslog_message" |
+        timeout 15 openssl s_client "${openssl_args[@]}"
+}
+
+# Process installation results on script exit
+kuma_install_finish() {
+
+    local exit_code=$?
+    local status
+    local final_message
+    local send_exit_code
+
+    trap - EXIT
+    set +e
+
+    # Determine installation status
+    if [ "$exit_code" -eq 0 ]; then
+        status="SUCCESS"
+    else
+        status="FAILED"
+    fi
+
+    echo "Installation status: $status"
+    echo "Exit code: $exit_code"
+    echo "===== Installation finished: $(date) ====="
+
+    # Restore original output streams
+    exec 1>&3 2>&4
+    exec 3>&- 4>&-
+
+    # Wait until tee finishes writing logs
+    wait "$KUMA_INSTALL_TEE_PID" || true
+
+    # Group diagnostics and limit the complete message to 900 bytes.
+    # LC_ALL=C makes the limit independent of the host locale.
+    local LC_ALL=C
+    local prefix="status=$status exit_code=$exit_code installation_id=$KUMA_INSTALL_ID"
+    final_message=$(
+        sed -E 's/\x1B\[[0-9;]*[mK]//g' "$KUMA_INSTALL_TMP" |
+        tr -d '\r' |
+        LC_ALL=C awk -v prefix="$prefix" -v status="$status" '
+            # Shorten at a UTF-8 character boundary when necessary.
+            function clip(s, n) {
+                if (length(s) <= n) return s
+                while (n > 0 && substr(s, n+1, 1) ~ /[\200-\277]/) n--
+                return substr(s, 1, n)
+            }
+            function add(s, cap,    left, n) {
+                if (s == "") return
+                left = budget - length(out) - 3
+                if (left < 8) { cut = 1; return }
+                n = (left < cap ? left : cap)
+                if (length(s) > n) {
+                    s = clip(s, n-3) "..."
+                    cut = 1
+                }
+                out = out " | " s
+            }
+            function counted(s) {
+                return s (counts[s] > 1 ? " (" counts[s] " occurrences)" : "")
+            }
+            BEGIN {
+                suffix = " | Full log: /var/log/kuma_auditd_install.log"
+                flag = " | truncated=true"
+                budget = 900 - length(suffix) - length(flag)
+                out = prefix
+            }
+            {
+                lower = tolower($0)
+                if (lower ~ /^installation status:/) next
+                if (lower !~ /error|failed|failure|warning/) next
+                # Collect numbered audit.rules errors separately.
+                if (lower ~ /there was an error in line [0-9]+ of \/etc\/audit\/audit\.rules([[:space:]]|$)/) {
+                    n = lower
+                    sub(/^.*there was an error in line /, "", n)
+                    sub(/[^0-9].*$/, "", n)
+                    n += 0
+                    if (!(n in seenline)) { seenline[n] = 1; lines[++nl] = n }
+                    next
+                }
+                if (++counts[$0] == 1) {
+                    if (lower ~ /error sending add rule data request/) rule[++nr] = $0
+                    else if (lower ~ /error|failed|failure/ && lower !~ /^[[:space:]]*warning:/) critical[++nc] = $0
+                    else warnings[++nw] = $0
+                }
+            }
+            END {
+                if (!nc && !nr && !nw && !nl) {
+                    if (status == "SUCCESS") print prefix " | Installation completed successfully"
+                    else print prefix " | Installation failed. See local installation log" suffix
+                    exit
+                }
+                # Most recent non-rule errors first, especially on failed installations.
+                for (i = nc; i >= 1; i--) add(counted(critical[i]), 260)
+                if (nl || nr) {
+                    add("Warning: audit rule load errors", 100)
+                    # Sort numeric line numbers and compress consecutive ranges.
+                    for (i = 2; i <= nl; i++) {
+                        n = lines[i]; j = i-1
+                        while (j > 0 && lines[j] > n) { lines[j+1] = lines[j]; j-- }
+                        lines[j+1] = n
+                    }
+                    ranges = ""
+                    for (i = 1; i <= nl; i++) {
+                        first = lines[i]; last = first
+                        while (i < nl && lines[i+1] == last+1) last = lines[++i]
+                        ranges = ranges (ranges == "" ? "" : ",") first (last > first ? "-" last : "")
+                    }
+                    if (nl) add("Failed rule lines (" nl " unique): " ranges, 300)
+                    for (i = 1; i <= nr; i++) add(counted(rule[i]), 180)
+                }
+                for (i = 1; i <= nw; i++) add(counted(warnings[i]), 180)
+                print out (cut ? flag : "") suffix
+            }
+        '
+    )
+
+    # Preserve the installation result even if diagnostic formatting fails.
+    if [[ -z "$final_message" || ${#final_message} -gt 900 ]]; then
+        final_message="$prefix | Warning: diagnostic formatting failed | Full log: $KUMA_INSTALL_LOG"
+    fi
+
+    # Send installation event to KUMA
+    if [ -n "$KUMA_INSTALL_HOST" ] &&
+       [ -n "$KUMA_INSTALL_PORT" ]; then
+
+        if [ "$KUMA_INSTALL_TLS" -eq 1 ]; then
+
+            kuma_install_send_tls "$final_message" \
+                >> "$KUMA_INSTALL_LOG" 2>&1
+
+            send_exit_code=$?
+
+        else
+
+            kuma_install_send_plain "$final_message" \
+                >> "$KUMA_INSTALL_LOG" 2>&1
+
+            send_exit_code=$?
+
+        fi
+
+        if [ "$send_exit_code" -eq 0 ]; then
+
+            echo "Installation log sent to KUMA" |
+                tee -a "$KUMA_INSTALL_LOG"
+
+        else
+
+            echo "Warning: Failed to send installation log to KUMA (code: $send_exit_code)" |
+                tee -a "$KUMA_INSTALL_LOG"
+
+        fi
+
+    else
+
+        echo "Remote installation logging skipped: missing destination" |
+            tee -a "$KUMA_INSTALL_LOG"
+
+    fi
+
+    # Remove temporary log
+    rm -f "$KUMA_INSTALL_TMP"
+
+    # Return original script exit code to KSC
+    exit "$exit_code"
+}
+
+# Register exit handler
+trap kuma_install_finish EXIT
+
+# Installation start
+echo "===== Installation started: $(date) ====="
+echo "Installation ID: $KUMA_INSTALL_ID"
+echo "Arguments: $*"
+
+# ==========================================================
+# End of KUMA Auditd Installation Logging
+# ==========================================================
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 NC='\033[0m'
 
-SCRIPT_USAGE="\n$(basename "$0") -kuma_host <IP_OR_FQDN> -port <PORT_NUMBER> -tcp|-udp -rsyslog|-syslog_ng [-tls] [-tls_ca <CA_FILE>] [-tls_peer <NAME>] [/path/file with rules] [-h]\n
+SCRIPT_USAGE="\n$(basename "$0") -kuma_host <IP_OR_FQDN> -port <PORT_NUMBER> -tcp|-udp -rsyslog|-syslog_ng [-tls] [-tls_ca <CA_FILE>] [-tls_peer <NAME>] [-non-interactive] [/path/file with rules] [-h]\n
 Where:
     ${YELLOW}-kuma_host${NC} (or ${YELLOW}-kuma_ip${NC}) -- KUMA Collector IPv4 address or FQDN
     ${YELLOW}-port${NC} -- use specific port for sending events to KUMA Collector
@@ -18,6 +346,7 @@ Where:
     ${YELLOW}-tls_ca${NC} <file> -- PEM CA certificate to validate the KUMA Collector certificate (optional; omit for TLS without certificate validation)
     ${YELLOW}-tls_peer${NC} <name> -- FQDN/CN from the KUMA Collector certificate (for rsyslog with -tls_ca; defaults to -kuma_host if FQDN is used)
     ${YELLOW}/path/file with rules${NC} -- local auditd rules file (optional). If not specified, the script will download the file from KUMA server
+    ${YELLOW}-non-interactive${NC} -- disable interactive prompts and exit with an error if manual input is required
     ${YELLOW}-h${NC} -- show help\n
 Example:
     ./kuma_auditd.sh -kuma_host 10.10.10.10 -port 5555 -tcp -rsyslog
@@ -126,6 +455,7 @@ RULES_FILE=""
 TLS=0
 TLS_CA=""
 TLS_PEER=""
+NON_INTERACTIVE=0
 
 # Parsing arguments
 while [[ $# -gt 0 ]]; do
@@ -136,7 +466,7 @@ while [[ $# -gt 0 ]]; do
         ;;
 
         "-kuma_ip"|"-kuma_host")
-            if [[ -z "$2" ]]; then
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
                 echo -e "${RED}Error: $1 requires an IP address or FQDN${NC}"
                 exit 1
             fi
@@ -155,7 +485,7 @@ while [[ $# -gt 0 ]]; do
         ;;
 
         "-port")
-            if [[ "$2" =~ ^[0-9]{1,5}$ ]] && (( 10#$2 >= 1 && 10#$2 <= 65535 )); then
+            if [[ "${2:-}" =~ ^[0-9]{1,5}$ ]] && (( 10#$2 >= 1 && 10#$2 <= 65535 )); then
                 KUMA_PORT="$2"
                 shift 2
             else
@@ -190,7 +520,7 @@ while [[ $# -gt 0 ]]; do
         ;;
 
         "-tls_ca")
-            if [[ -z "$2" ]]; then
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
                 echo -e "${RED}Error: -tls_ca requires a path to a CA certificate file${NC}"
                 exit 1
             fi
@@ -199,13 +529,18 @@ while [[ $# -gt 0 ]]; do
         ;;
 
         "-tls_peer")
-            if [[ -z "$2" ]]; then
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
                 echo -e "${RED}Error: -tls_peer requires a value${NC}"
                 exit 1
             fi
             TLS_PEER="$2"
             shift 2
         ;;
+
+        "-non-interactive")
+            NON_INTERACTIVE=1
+            shift
+            ;;
 
         -*)
             echo -e "${RED}Unknown argument: $1${NC}"
@@ -245,6 +580,17 @@ if [[ -z "$SYSLOG_DAEMON" ]]; then
     exit 1
 fi
 
+# Validate local input files before changing service configuration
+if [[ "$NON_INTERACTIVE" -eq 1 && -z "$RULES_FILE" ]]; then
+    echo -e "${RED}Error: Audit rules file must be specified in non-interactive mode${NC}"
+    exit 1
+fi
+
+if [[ -n "$RULES_FILE" && ( ! -f "$RULES_FILE" || ! -r "$RULES_FILE" ) ]]; then
+    echo -e "${RED}Error: Rules file $RULES_FILE is missing or unreadable${NC}"
+    exit 1
+fi
+
 # Checking TLS-related arguments
 if [[ -n "$TLS_CA" && "$TLS" -ne 1 ]]; then
     echo -e "${RED}Error: -tls_ca requires -tls${NC}"
@@ -262,8 +608,8 @@ if [[ "$TLS" -eq 1 ]]; then
         exit 1
     fi
 
-    if [[ -n "$TLS_CA" && ! -f "$TLS_CA" ]]; then
-        echo -e "${RED}Error: CA certificate file $TLS_CA not found${NC}"
+    if [[ -n "$TLS_CA" && ( ! -f "$TLS_CA" || ! -r "$TLS_CA" ) ]]; then
+        echo -e "${RED}Error: CA certificate file $TLS_CA is missing or unreadable${NC}"
         exit 1
     fi
 
@@ -294,6 +640,11 @@ if [[ "$IS_FQDN" -eq 1 ]]; then
     if is_fqdn_resolvable "$KUMA_HOST"; then
         echo -e "Resolving FQDN $KUMA_HOST - ${GREEN}OK${NC}"
     else
+        if [[ "$NON_INTERACTIVE" -eq 1 ]]; then
+            echo -e "${RED}Error: FQDN '$KUMA_HOST' cannot be resolved. Manual input is disabled in non-interactive mode${NC}"
+            exit 1
+        fi
+
         echo -e "${YELLOW}Warning: FQDN '$KUMA_HOST' cannot be resolved via DNS or /etc/hosts.${NC}"
         while true; do
             read -r -p "Would you like to add an entry for '$KUMA_HOST' to /etc/hosts? (yes/no): " ADD_HOSTS_ANS
@@ -430,21 +781,19 @@ if [[ "$SYSLOG_DAEMON" == "rsyslog" ]]; then
         fi
 
         if [[ -n "$TLS_CA" ]]; then
-            mkdir -p /etc/rsyslog
-            if ! cp "$TLS_CA" /etc/rsyslog/ca.crt; then
-                echo -e "${RED}Error: Cannot copy $TLS_CA to /etc/rsyslog/ca.crt${NC}"
-                exit 1
-            fi
+            if ! install -m 0644 -o root -g root \
+                "$TLS_CA" /etc/rsyslog.d/kuma-ca.crt; then
+                echo -e "${RED}Error: Cannot install CA certificate to /etc/rsyslog.d/kuma-ca.crt${NC}"
+            exit 1
+        fi
             cat > "$SYSLOG_CONF_FILE" <<EOF
 module(load="imfile")
-module(load="omfwd")
-module(load="gtls")
 
 \$DefaultNetstreamDriver gtls
 \$ActionSendStreamDriverMode 1
 \$ActionSendStreamDriverAuthMode x509/name
 \$ActionSendStreamDriverPermittedPeer $TLS_PEER
-\$DefaultNetstreamDriverCAFile /etc/rsyslog/ca.crt
+\$DefaultNetstreamDriverCAFile /etc/rsyslog.d/kuma-ca.crt
 
 \$InputFileName /var/log/audit/audit.log
 \$InputFileTag auditd:
@@ -459,8 +808,6 @@ EOF
         else
             cat > "$SYSLOG_CONF_FILE" <<EOF
 module(load="imfile")
-module(load="omfwd")
-module(load="gtls")
 
 \$DefaultNetstreamDriver gtls
 \$ActionSendStreamDriverMode 1
@@ -771,6 +1118,30 @@ else
     fi
 fi
 
+# Adapt the specific Chrony exclusion on Astra Linux only.
+CHRONY_RULE_PATTERN='^[[:space:]]*-a[[:space:]]+never,exit[[:space:]]+-F[[:space:]]+arch=b64[[:space:]]+-S[[:space:]]+adjtimex[[:space:]]+-F[[:space:]]+auid=-1[[:space:]]+-F[[:space:]]+uid=chrony[[:space:]]+-F[[:space:]]+subj_type=chronyd_t[[:space:]]*(#.*)?$'
+
+if [[ -r /etc/os-release ]] && ( . /etc/os-release; [[ "$ID" == "astra" ]] ); then
+    if grep -Eq -- "$CHRONY_RULE_PATTERN" "$TARGET_RULES_FILE"; then
+        if getent passwd _chrony >/dev/null; then
+            if ! sed -i -E "/$CHRONY_RULE_PATTERN/s/uid=chrony/uid=_chrony/" "$TARGET_RULES_FILE"; then
+                echo -e "${RED}Error: Failed to adapt Chrony audit rule${NC}"
+                exit 1
+            fi
+            echo -e "${YELLOW}Warning: Adapted Chrony audit exclusion (uid=chrony -> uid=_chrony) for Astra Linux${NC}"
+        elif ! getent passwd chrony >/dev/null; then
+            echo -e "${RED}Error: Neither chrony nor _chrony user exists; cannot adapt Chrony audit rule${NC}"
+            exit 1
+        fi
+    else
+        chrony_grep_status=$?
+        if [[ "$chrony_grep_status" -ne 1 ]]; then
+            echo -e "${RED}Error: Failed to inspect audit rules for Chrony exclusion${NC}"
+            exit 1
+        fi
+    fi
+fi
+
 append_kb_rules_safely "$TARGET_RULES_FILE" << 'EOF'
 # root authorized_keys
 -w /root/.ssh/authorized_keys -p wa -k rootkey
@@ -837,15 +1208,23 @@ append_kb_rules_safely "$TARGET_RULES_FILE" << 'EOF'
 -w /usr/bin/split -p x -k split
 EOF
 
-# Restart auditd service (with augenrules support and fallback)
+# Load audit rules and check the result
 if command -v augenrules &> /dev/null; then
-    augenrules --load &> /dev/null
-    echo -e "Loading audit rules via augenrules - ${GREEN}OK${NC}"
+    if augenrules --load; then
+        echo -e "Loading audit rules via augenrules - ${GREEN}OK${NC}"
+    else
+        echo -e "${RED}Error: augenrules --load failed${NC}"
+        exit 1
+    fi
+else
+    echo -e "${RED}Error: augenrules is not installed; cannot load audit rules${NC}"
+    exit 1
 fi
 
-if systemctl restart auditd.service &> /dev/null; then
+# Restart auditd service (with fallback)
+if systemctl restart auditd.service; then
     echo -e "Restarting auditd service - ${GREEN}OK${NC}"
-elif service auditd restart &> /dev/null; then
+elif service auditd restart; then
     echo -e "Restarting auditd service (via service) - ${GREEN}OK${NC}"
 else
     echo -e "${RED}Error: Failed to restart auditd${NC}"
@@ -853,15 +1232,73 @@ else
 fi
 
 # Checking if the audit.log file is filling up
+#AUDITD_LOG_FILE="/var/log/audit/audit.log"
+
+#INITIAL_SIZE=$(stat -c %s "$AUDITD_LOG_FILE")
+#sleep 10
+#CURRENT_SIZE=$(stat -c %s "$AUDITD_LOG_FILE")
+
+#if [ "$INITIAL_SIZE" -lt "$CURRENT_SIZE" ]; then
+#    echo -e "Audit logs are successfully written to the $AUDITD_LOG_FILE - ${GREEN}OK${NC}"
+#else
+#    echo -e "${RED}Error: Audit logs are not being written to the $AUDITD_LOG_FILE ${NC}" >&2
+#    exit 1
+#fi
+
+# ==========================================================
+# Checking auditd rules and audit log writing
+# ==========================================================
+
 AUDITD_LOG_FILE="/var/log/audit/audit.log"
+AUDITD_TEST_KEY="T1083_File_And_DIrectory_Discovery"
+AUDITD_TEST_EXEC="/usr/bin/find"
+AUDITD_TEST_MARKER="KUMA_AUDITD_TEST_$(hostname -s)_$(date +%s)_$$"
 
-INITIAL_SIZE=$(stat -c %s "$AUDITD_LOG_FILE")
-sleep 10
-CURRENT_SIZE=$(stat -c %s "$AUDITD_LOG_FILE")
-
-if [ "$INITIAL_SIZE" -lt "$CURRENT_SIZE" ]; then
-    echo -e "Audit logs are successfully written to the $AUDITD_LOG_FILE - ${GREEN}OK${NC}"
-else
-    echo -e "${RED}Error: Audit logs are not being written to the $AUDITD_LOG_FILE ${NC}" >&2
+# Check if the audit rule is loaded
+if ! auditctl -l | grep -Fq "$AUDITD_TEST_KEY"; then
+    echo -e "${RED}Error: Auditd test rule is not loaded${NC}"
     exit 1
 fi
+
+echo -e "Checking auditd test rule presence - ${GREEN}OK${NC}"
+
+# Execute a safe command monitored by auditd
+echo "Executing command to verify auditd event generation"
+
+if ! "$AUDITD_TEST_EXEC" /tmp -maxdepth 0 \
+    -name "$AUDITD_TEST_MARKER" >/dev/null; then
+
+    echo -e "${RED}Error: Failed to execute auditd test command${NC}"
+    exit 1
+fi
+
+# Wait for the corresponding audit event
+AUDITD_TEST_FOUND=0
+
+for ((attempt=1; attempt<=15; attempt++)); do
+
+    if ausearch -if "$AUDITD_LOG_FILE" \
+        -x "$AUDITD_TEST_EXEC" -ts recent -i 2>/dev/null |
+        grep -F "$AUDITD_TEST_MARKER" >/dev/null; then
+
+        AUDITD_TEST_FOUND=1
+        break
+    fi
+
+    sleep 1
+done
+
+# Check the result
+if [ "$AUDITD_TEST_FOUND" -eq 1 ]; then
+
+    echo -e "Checking auditd event generation - ${GREEN}OK${NC}"
+    echo -e "Checking audit log writing - ${GREEN}OK${NC}"
+
+else
+
+    echo -e "${RED}Error: Auditd test command event not found in audit.log${NC}"
+    exit 1
+
+fi
+
+exit 0
